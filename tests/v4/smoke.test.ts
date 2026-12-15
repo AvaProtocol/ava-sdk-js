@@ -8,6 +8,7 @@ import {
   AUTH_EXPIRY_MAX_MS,
   signAuthMessage,
 } from "@avaprotocol/sdk-js";
+import type { v4 } from "@avaprotocol/types";
 
 import { TEST_REST_URL } from "../utils/env";
 
@@ -401,7 +402,7 @@ describe("v4 SDK smoke", () => {
   describe("wallets.update", () => {
     const eoa = "0x209eb31c199bEB4c386eF83CF442DE1a00667a1F";
 
-    async function patch(body: { isHidden?: boolean; chainId?: number }) {
+    async function patch(body: v4.UpdateWalletRequest) {
       let captured: { url: string; method?: string; body?: unknown } | undefined;
       const fakeFetch: typeof fetch = async (input, init) => {
         captured = {
