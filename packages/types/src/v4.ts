@@ -92,6 +92,7 @@ export type WalletList = components["schemas"]["WalletList"];
 export type WalletUsage = components["schemas"]["WalletUsage"];
 export type AllocateWalletRequest = components["schemas"]["AllocateWalletRequest"];
 export type CreateWalletRequest = components["schemas"]["CreateWalletRequest"];
+export type UpdateWalletRequest = components["schemas"]["UpdateWalletRequest"];
 export type WithdrawRequest = components["schemas"]["WithdrawRequest"];
 export type WithdrawResponse = components["schemas"]["WithdrawResponse"];
 export type NonceResponse = components["schemas"]["NonceResponse"];
@@ -119,6 +120,7 @@ export type SessionPolicyList = components["schemas"]["SessionPolicyList"];
 // it is derived from the parent — keeping it in step automatically.
 export type SessionPolicyStatus = SessionPolicy["status"];
 export type PreparePolicyRequest = components["schemas"]["PreparePolicyRequest"];
+export type BudgetGasFunding = components["schemas"]["BudgetGasFunding"];
 export type PreparedPolicy = components["schemas"]["PreparedPolicy"];
 export type PolicySigning = components["schemas"]["PolicySigning"];
 export type BudgetChangeState = components["schemas"]["BudgetChangeState"];

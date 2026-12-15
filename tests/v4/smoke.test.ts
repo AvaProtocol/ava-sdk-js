@@ -398,6 +398,45 @@ describe("v4 SDK smoke", () => {
     });
   });
 
+  describe("wallets.update", () => {
+    const eoa = "0x209eb31c199bEB4c386eF83CF442DE1a00667a1F";
+
+    async function patch(body: { isHidden?: boolean; chainId?: number }) {
+      let captured: { url: string; method?: string; body?: unknown } | undefined;
+      const fakeFetch: typeof fetch = async (input, init) => {
+        captured = {
+          url: String(input),
+          method: init?.method,
+          body: JSON.parse(String(init?.body)),
+        };
+        return new Response(JSON.stringify({ address: eoa, isHidden: body.isHidden }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      const client = new Client({
+        baseUrl: "http://example.test/api/v1",
+        token: "base-signed-jwt",
+        fetchImpl: fakeFetch,
+      });
+      await client.wallets.update(eoa, body);
+      return captured!;
+    }
+
+    test("sends chainId in the PATCH body to pick a designated EOA's network", async () => {
+      const sent = await patch({ isHidden: true, chainId: 130 });
+      expect(sent.method).toBe("PATCH");
+      expect(new URL(sent.url).pathname).toBe(`/api/v1/wallets/${eoa}`);
+      expect(new URL(sent.url).searchParams.has("chainId")).toBe(false);
+      expect(sent.body).toStrictEqual({ isHidden: true, chainId: 130 });
+    });
+
+    test("omits chainId so the gateway uses the JWT's chain", async () => {
+      const sent = await patch({ isHidden: false });
+      expect(sent.body).toStrictEqual({ isHidden: false });
+    });
+  });
+
   describe("transport behaviour", () => {
     test("APIError surfaces problem+json fields when fetch returns 4xx", async () => {
       // Hand-roll a fetch that returns 401 problem+json so we don't need

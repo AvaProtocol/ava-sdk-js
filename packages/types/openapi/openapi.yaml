@@ -1562,12 +1562,21 @@ components:
         classificationMethod:
           type: string
           enum: [ruleBased, llm]
+          description: The gateway emits ruleBased. The llm member is retained for compatibility with existing SDKs.
         confidence:
           type: number
           format: float
           minimum: 0
           maximum: 1
         reason: { type: string }
+        enabled:
+          type: boolean
+          description: Whether value-fee billing applies. Stored V1 fee results omit this field and their reported percentage accrued no charge.
+        chargeAmount:
+          $ref: '#/components/schemas/Fee'
+        matchedRule:
+          type: string
+          description: Stable identifier for the matching tier rule.
 
     FeeDiscount:
       type: object
@@ -1612,7 +1621,13 @@ components:
           description: Config of the trigger or node at execution time.
         metadata:
           additionalProperties: true
-          description: Optional structured metadata for testing/debugging.
+          description: |
+            Loop steps with failed iterations may include `iterationFailures`, ordered by
+            zero-based index in `output.data`. Each entry carries `index`, symbolic `errorCode`,
+            `error`, and optional `errorDetails`. For `BUDGET_USED_UP`, the details identify the
+            exhausted budget's token and give `needed` and `remaining` as decimal base-unit strings.
+            `BUDGET_REVOKED` identifies a revoked wallet budget. A late confirmation removes the
+            successful index from the list.
         executionContext:
           additionalProperties: true
           description: Runtime flags and extra info (e.g., `isSimulated`).
@@ -1675,7 +1690,7 @@ components:
           description: Per-node actual costs (gas, external API).
         valueFee:
           $ref: '#/components/schemas/ValueFee'
-          description: Value-capture fee charged (post-paid).
+          description: Effective value fee and matched rule. Absent when a fee result is unavailable, including pending executions.
         summary: { $ref: '#/components/schemas/ExecutionSummary' }
         authorization:
           $ref: '#/components/schemas/SessionAuthorization'
@@ -1822,6 +1837,7 @@ components:
       type: object
       properties:
         isHidden: { type: boolean }
+        chainId: { $ref: '#/components/schemas/ChainId' }
 
     WithdrawRequest:
       type: object
@@ -2187,9 +2203,21 @@ components:
         budget, workflow grant, or no grant. It is sized for a single run
         and filled from what this simulation sent, so a loop over an earlier
         step's output has amounts. It is never multiplied by the runs left,
-        unlike `required` in workflow mode. Its `nativeSpendCap` is ETH the
-        workflow sends; it never includes self-funded gas, and its
-        `nativeGasWei` is omitted. Present when the workflow moves funds.
+        unlike `required` in workflow mode. Present when the workflow moves
+        funds.
+
+        Its `nativeSpendCap` is the ETH one run sends plus, on a network
+        that does not sponsor gas, that run's self-funded gas, and
+        `nativeGasWei` is the gas part. So `nativeSpendCap` less
+        `nativeGasWei` is the ETH sent, and the run count times
+        `nativeSpendCap` is what the create check charges a wallet budget
+        for that many runs. Gas is included only where the create check
+        charges it: when the run sends ETH, or when the wallet's grant
+        already caps ETH. A run that sends no ETH can then have a
+        `nativeSpendCap` that is all gas. It is steady UserOps only; the
+        wallet's one install is priced by the grant's own preparation. A
+        send whose UserOp count is unknown (a loop over an earlier step's
+        output) adds no gas, as at create.
 
         `perRun` is for the network this simulation ran on (the request's
         `chainId`), even when `status` and `required` report another chain
@@ -2249,11 +2277,13 @@ components:
             in `perRun`: a split, a batch ceiling, or a send whose amount
             the simulation did not show. A token listed here has no amount
             in `perRun`, even when some of its sends are fixed. The caller
-            asks the owner for one.
+            asks the owner for one when preparing a new limit. A known
+            zero transfer or allowance reset is listed only when the
+            token also needs a new cap. A covered reset needs no input.
           items: { $ref: '#/components/schemas/EthereumAddress' }
         perRunNativeUnsized:
           type: boolean
-          description: One run's ETH sent has no amount in `perRun`. The caller asks the owner for one.
+          description: One run's native budget could not be sized, including any applicable self-funded gas. The caller needs an amount before it can propose that limit.
         detail:
           type: string
 
@@ -2426,10 +2456,17 @@ components:
           type: array
           items: { $ref: '#/components/schemas/SessionPolicyExpiryChange' }
 
+    BudgetGasFunding:
+      type: string
+      enum: [source, sponsored]
+      description: Who pays gas for the reviewed smart-wallet spending permission.
     PreparePolicyRequest:
       type: object
       required: [chainId, agentLabel]
       properties:
+        gasFunding:
+          $ref: '#/components/schemas/BudgetGasFunding'
+          description: Budget preparations default to source. A sponsored request must obtain a paymaster quote or return BUDGET_SPONSORSHIP_UNAVAILABLE.
         approvalDiscovery:
           $ref: '#/components/schemas/BudgetApprovalDiscovery'
         budget:
@@ -2438,7 +2475,7 @@ components:
             Owner totals, independent of workflow run counts. Budget signing
             requires the stored owner-operation handoff, with separate
             preparation and signing flags. It never produces a legacy
-            deferred-install signature. Signing is Sepolia-only, self-funded,
+            deferred-install signature. Signing is enabled per network
             and subject to the configurable maximum fee (default 0.005 ETH).
         chainId: { $ref: '#/components/schemas/ChainId' }
         agentLabel:
@@ -2524,7 +2561,9 @@ components:
           items: { type: string }
           description: |
             Enabled tasks this prepare may leave out of the merged grant.
-            Honored only when `add` is set. Echo the same ids on submit.
+            For an owner-signed wallet budget, the gateway pauses the named
+            workflows on this wallet when the budget becomes active. For a
+            legacy grant prepared with `add`, echo the same ids on submit.
             When the runner has a usable grant, a task whose target cannot
             be read does not fail prepare and does not add that target.
             When there is no usable grant, that task is
@@ -2841,7 +2880,10 @@ components:
           maxItems: 10000
           description: Complete resulting callable target set; its sorted unique address words are hashed as allowedContractsHash.
           items: { $ref: '#/components/schemas/EthereumAddress' }
-        source: { type: string, enum: [moralis] }
+        source:
+          type: string
+          description: Signed inventory source. Unichain and Robinhood Chain use ERC-20 Approval event history.
+          enum: [moralis, erc20_approval_logs]
         fetchedAt: { type: integer, format: int64 }
         complete: { type: boolean }
         signature: { $ref: '#/components/schemas/Hex' }
@@ -2861,15 +2903,16 @@ components:
         Budget preparations use owner_operation and omit legacy digest and
         typedData. Preparation and first submission have separate feature flags,
         off by default. With signing enabled, signature-only first submission
-        relays the exact stored owner operation on Sepolia. The owner
-        personal_signs the 32 raw bytes of userOpHash. Submission is self-funded
-        and fee capped; repeat submissions reconcile without rebroadcasting.
+        relays the exact stored owner operation. The owner personal_signs the
+        32 raw bytes of userOpHash, including the quoted paymaster when sponsored.
+        Both funding modes are fee capped; repeat submissions reconcile without rebroadcasting.
       properties:
         kind: { type: string, enum: [deferred_action, owner_operation] }
         preparationId: { $ref: '#/components/schemas/Ulid' }
         userOp: { $ref: '#/components/schemas/OwnerUserOperationV07' }
         userOpHash: { $ref: '#/components/schemas/Bytes32' }
-        maxFeeWei: { type: string, pattern: '^[0-9]+$' }
+        gasFunding: { $ref: '#/components/schemas/BudgetGasFunding' }
+        maxFeeWei: { type: string, pattern: '^[0-9]+$', description: Maximum operation fee including gas covered by a sponsor. }
         expiresAt: { type: integer, format: int64 }
         signingMethod: { type: string, enum: [personal_sign] }
         entryPoint: { $ref: '#/components/schemas/EthereumAddress' }
@@ -3623,6 +3666,9 @@ paths:
       description: |
         Returns the platform execution fee, per-node COGS (gas, external
         API costs), and the workflow-level value-capture fee tier.
+        The optional body field `chainId` selects the network to price.
+        When omitted, the JWT audience chain is used if served, otherwise
+        the gateway default. An explicit unsupported chain returns 400.
       operationId: estimateWorkflowFees
       requestBody:
         required: true
@@ -4012,7 +4058,13 @@ paths:
     patch:
       tags: [Wallets]
       summary: Update wallet properties
-      description: 'Derived-wallet visibility is global across supported networks. Restoring an archived wallet requires capacity under the owner-wide active limit. Designated EOAs remain network-scoped.'
+      description: |
+        Derived-wallet visibility is shared across supported networks. Restoring
+        an archived wallet requires capacity under the owner-wide active limit.
+        For a designated EOA, visibility changes only on the network selected by
+        the optional body field `chainId`. When omitted, the JWT audience chain is
+        used if served, otherwise the gateway default. An explicit unsupported
+        chain returns 400.
       operationId: updateWallet
       requestBody:
         required: true
@@ -4025,6 +4077,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Wallet' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -4257,7 +4310,7 @@ paths:
         exact operation. Repeat calls reconcile the hash without rebroadcasting.
         Rejected or unknown sends keep the hold until the nonce is consumed.
         Successful inclusion stays submitted until reset proof passes; activation
-        and hold release are atomic. Signing is self-funded and fee capped.
+        and hold release are atomic. The fee ceiling applies to both sponsored and wallet-funded installs.
         An outstanding legacy signature found by the submit-time recheck returns
         409 BUDGET_LEGACY_GRANT_PENDING with legacyGrantDeadline, the latest
         outstanding signature deadline in unix milliseconds.

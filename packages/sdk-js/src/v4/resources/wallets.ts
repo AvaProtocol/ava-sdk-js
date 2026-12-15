@@ -110,11 +110,15 @@ export class WalletsResource {
    * PATCH /wallets/{address} — partial update. The only mutable
    * field today is `isHidden`. For derived identities archive/restore applies
    * globally, and restoration requires a free owner-wide slot. Designated
-   * EOAs retain network-specific visibility. Keyed by **address**, not salt — callers that
-   * still think in salts must look up the address first via
-   * `create({ salt })`.
+   * EOAs retain network-specific visibility: `chainId` selects the network
+   * whose EOA record changes, so one sign-in can archive on any served
+   * chain. Omitted, the gateway uses the JWT's chain, then its default; an
+   * explicit chain the gateway does not serve returns 400. Gateway v6.11.0
+   * and earlier ignore `chainId` and use the JWT's chain. Keyed by **address**,
+   * not salt — callers that still think in salts must look up the address
+   * first via `create({ salt })`.
    */
-  update(address: string, body: { isHidden?: boolean }): Promise<v4.Wallet> {
+  update(address: string, body: v4.UpdateWalletRequest): Promise<v4.Wallet> {
     return this.transport.request<v4.Wallet>({
       path: `/wallets/${encodeURIComponent(address)}`,
       method: "PATCH",
