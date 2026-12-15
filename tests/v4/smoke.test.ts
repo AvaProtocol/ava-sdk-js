@@ -8,6 +8,7 @@ import {
   AUTH_EXPIRY_MAX_MS,
   signAuthMessage,
 } from "@avaprotocol/sdk-js";
+import type { v4 } from "@avaprotocol/types";
 
 import { TEST_REST_URL } from "../utils/env";
 
@@ -395,6 +396,45 @@ describe("v4 SDK smoke", () => {
       const client = new Client({ baseUrl: "http://example.test/api/v1", fetchImpl: fakeFetch });
       const final = await client.executions.waitForTerminal("e1", { workflowId: "wf1" });
       expect(final.status).toBe("success");
+    });
+  });
+
+  describe("wallets.update", () => {
+    const eoa = "0x209eb31c199bEB4c386eF83CF442DE1a00667a1F";
+
+    async function patch(body: v4.UpdateWalletRequest) {
+      let captured: { url: string; method?: string; body?: unknown } | undefined;
+      const fakeFetch: typeof fetch = async (input, init) => {
+        captured = {
+          url: String(input),
+          method: init?.method,
+          body: JSON.parse(String(init?.body)),
+        };
+        return new Response(JSON.stringify({ address: eoa, isHidden: body.isHidden }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      const client = new Client({
+        baseUrl: "http://example.test/api/v1",
+        token: "base-signed-jwt",
+        fetchImpl: fakeFetch,
+      });
+      await client.wallets.update(eoa, body);
+      return captured!;
+    }
+
+    test("sends chainId in the PATCH body to pick a designated EOA's network", async () => {
+      const sent = await patch({ isHidden: true, chainId: 130 });
+      expect(sent.method).toBe("PATCH");
+      expect(new URL(sent.url).pathname).toBe(`/api/v1/wallets/${eoa}`);
+      expect(new URL(sent.url).searchParams.has("chainId")).toBe(false);
+      expect(sent.body).toStrictEqual({ isHidden: true, chainId: 130 });
+    });
+
+    test("omits chainId so the gateway uses the JWT's chain", async () => {
+      const sent = await patch({ isHidden: false });
+      expect(sent.body).toStrictEqual({ isHidden: false });
     });
   });
 

@@ -351,6 +351,9 @@ export interface paths {
          * Estimate per-execution fees for a workflow definition
          * @description Returns the platform execution fee, per-node COGS (gas, external
          *     API costs), and the workflow-level value-capture fee tier.
+         *     The optional body field `chainId` selects the network to price.
+         *     When omitted, the JWT audience chain is used if served, otherwise
+         *     the gateway default. An explicit unsupported chain returns 400.
          */
         readonly post: operations["estimateWorkflowFees"];
         readonly delete?: never;
@@ -637,7 +640,12 @@ export interface paths {
         readonly head?: never;
         /**
          * Update wallet properties
-         * @description Derived-wallet visibility is global across supported networks. Restoring an archived wallet requires capacity under the owner-wide active limit. Designated EOAs remain network-scoped.
+         * @description Derived-wallet visibility is shared across supported networks. Restoring
+         *     an archived wallet requires capacity under the owner-wide active limit.
+         *     For a designated EOA, visibility changes only on the network selected by
+         *     the optional body field `chainId`. When omitted, the JWT audience chain is
+         *     used if served, otherwise the gateway default. An explicit unsupported
+         *     chain returns 400.
          */
         readonly patch: operations["updateWallet"];
         readonly trace?: never;
@@ -804,7 +812,7 @@ export interface paths {
          *     exact operation. Repeat calls reconcile the hash without rebroadcasting.
          *     Rejected or unknown sends keep the hold until the nonce is consumed.
          *     Successful inclusion stays submitted until reset proof passes; activation
-         *     and hold release are atomic. Signing is self-funded and fee capped.
+         *     and hold release are atomic. The fee ceiling applies to both sponsored and wallet-funded installs.
          *     An outstanding legacy signature found by the submit-time recheck returns
          *     409 BUDGET_LEGACY_GRANT_PENDING with legacyGrantDeadline, the latest
          *     outstanding signature deadline in unix milliseconds.
@@ -2328,11 +2336,19 @@ export interface components {
             readonly tier: components["schemas"]["ExecutionTier"];
             /** @description What the percentage applies to (e.g., `input_token_value`). */
             readonly valueBase?: string;
-            /** @enum {string} */
+            /**
+             * @description The gateway emits ruleBased. The llm member is retained for compatibility with existing SDKs.
+             * @enum {string}
+             */
             readonly classificationMethod?: "ruleBased" | "llm";
             /** Format: float */
             readonly confidence?: number;
             readonly reason?: string;
+            /** @description Whether value-fee billing applies. Stored V1 fee results omit this field and their reported percentage accrued no charge. */
+            readonly enabled?: boolean;
+            readonly chargeAmount?: components["schemas"]["Fee"];
+            /** @description Stable identifier for the matching tier rule. */
+            readonly matchedRule?: string;
         };
         readonly FeeDiscount: {
             /** @enum {string} */
@@ -2370,7 +2386,14 @@ export interface components {
             readonly config?: {
                 readonly [key: string]: unknown;
             };
-            /** @description Optional structured metadata for testing/debugging. */
+            /**
+             * @description Loop steps with failed iterations may include `iterationFailures`, ordered by
+             *     zero-based index in `output.data`. Each entry carries `index`, symbolic `errorCode`,
+             *     `error`, and optional `errorDetails`. For `BUDGET_USED_UP`, the details identify the
+             *     exhausted budget's token and give `needed` and `remaining` as decimal base-unit strings.
+             *     `BUDGET_REVOKED` identifies a revoked wallet budget. A late confirmation removes the
+             *     successful index from the list.
+             */
             readonly metadata?: {
                 readonly [key: string]: unknown;
             };
@@ -2430,7 +2453,7 @@ export interface components {
             readonly executionFee?: components["schemas"]["Fee"];
             /** @description Per-node actual costs (gas, external API). */
             readonly cogs?: readonly components["schemas"]["NodeCOGS"][];
-            /** @description Value-capture fee charged (post-paid). */
+            /** @description Effective value fee and matched rule. Absent when a fee result is unavailable, including pending executions. */
             readonly valueFee?: components["schemas"]["ValueFee"];
             readonly summary?: components["schemas"]["ExecutionSummary"];
             /**
@@ -2545,6 +2568,7 @@ export interface components {
         };
         readonly UpdateWalletRequest: {
             readonly isHidden?: boolean;
+            readonly chainId?: components["schemas"]["ChainId"];
         };
         readonly WithdrawRequest: {
             readonly recipientAddress: components["schemas"]["EthereumAddress"];
@@ -2792,9 +2816,21 @@ export interface components {
          *     budget, workflow grant, or no grant. It is sized for a single run
          *     and filled from what this simulation sent, so a loop over an earlier
          *     step's output has amounts. It is never multiplied by the runs left,
-         *     unlike `required` in workflow mode. Its `nativeSpendCap` is ETH the
-         *     workflow sends; it never includes self-funded gas, and its
-         *     `nativeGasWei` is omitted. Present when the workflow moves funds.
+         *     unlike `required` in workflow mode. Present when the workflow moves
+         *     funds.
+         *
+         *     Its `nativeSpendCap` is the ETH one run sends plus, on a network
+         *     that does not sponsor gas, that run's self-funded gas, and
+         *     `nativeGasWei` is the gas part. So `nativeSpendCap` less
+         *     `nativeGasWei` is the ETH sent, and the run count times
+         *     `nativeSpendCap` is what the create check charges a wallet budget
+         *     for that many runs. Gas is included only where the create check
+         *     charges it: when the run sends ETH, or when the wallet's grant
+         *     already caps ETH. A run that sends no ETH can then have a
+         *     `nativeSpendCap` that is all gas. It is steady UserOps only; the
+         *     wallet's one install is priced by the grant's own preparation. A
+         *     send whose UserOp count is unknown (a loop over an earlier step's
+         *     output) adds no gas, as at create.
          *
          *     `perRun` is for the network this simulation ran on (the request's
          *     `chainId`), even when `status` and `required` report another chain
@@ -2847,10 +2883,12 @@ export interface components {
              *     in `perRun`: a split, a batch ceiling, or a send whose amount
              *     the simulation did not show. A token listed here has no amount
              *     in `perRun`, even when some of its sends are fixed. The caller
-             *     asks the owner for one.
+             *     asks the owner for one when preparing a new limit. A known
+             *     zero transfer or allowance reset is listed only when the
+             *     token also needs a new cap. A covered reset needs no input.
              */
             readonly perRunUnsizedTokens?: readonly components["schemas"]["EthereumAddress"][];
-            /** @description One run's ETH sent has no amount in `perRun`. The caller asks the owner for one. */
+            /** @description One run's native budget could not be sized, including any applicable self-funded gas. The caller needs an amount before it can propose that limit. */
             readonly perRunNativeUnsized?: boolean;
             readonly detail?: string;
         };
@@ -2981,13 +3019,20 @@ export interface components {
             readonly capChanges?: readonly components["schemas"]["SessionPolicyCapChange"][];
             readonly expiryChanges?: readonly components["schemas"]["SessionPolicyExpiryChange"][];
         };
+        /**
+         * @description Who pays gas for the reviewed smart-wallet spending permission.
+         * @enum {string}
+         */
+        readonly BudgetGasFunding: "source" | "sponsored";
         readonly PreparePolicyRequest: {
+            /** @description Budget preparations default to source. A sponsored request must obtain a paymaster quote or return BUDGET_SPONSORSHIP_UNAVAILABLE. */
+            readonly gasFunding?: components["schemas"]["BudgetGasFunding"];
             readonly approvalDiscovery?: components["schemas"]["BudgetApprovalDiscovery"];
             /**
              * @description Owner totals, independent of workflow run counts. Budget signing
              *     requires the stored owner-operation handoff, with separate
              *     preparation and signing flags. It never produces a legacy
-             *     deferred-install signature. Signing is Sepolia-only, self-funded,
+             *     deferred-install signature. Signing is enabled per network
              *     and subject to the configurable maximum fee (default 0.005 ETH).
              */
             readonly budget?: components["schemas"]["WalletBudgetInput"];
@@ -3054,7 +3099,9 @@ export interface components {
             readonly basePolicyId?: string;
             /**
              * @description Enabled tasks this prepare may leave out of the merged grant.
-             *     Honored only when `add` is set. Echo the same ids on submit.
+             *     For an owner-signed wallet budget, the gateway pauses the named
+             *     workflows on this wallet when the budget becomes active. For a
+             *     legacy grant prepared with `add`, echo the same ids on submit.
              *     When the runner has a usable grant, a task whose target cannot
              *     be read does not fail prepare and does not add that target.
              *     When there is no usable grant, that task is
@@ -3297,8 +3344,11 @@ export interface components {
             readonly candidates: readonly components["schemas"]["BudgetApprovalPair"][];
             /** @description Complete resulting callable target set; its sorted unique address words are hashed as allowedContractsHash. */
             readonly allowedContracts: readonly components["schemas"]["EthereumAddress"][];
-            /** @enum {string} */
-            readonly source: "moralis";
+            /**
+             * @description Signed inventory source. Unichain and Robinhood Chain use ERC-20 Approval event history.
+             * @enum {string}
+             */
+            readonly source: "moralis" | "erc20_approval_logs";
             /** Format: int64 */
             readonly fetchedAt: number;
             readonly complete: boolean;
@@ -3313,9 +3363,9 @@ export interface components {
          * @description Budget preparations use owner_operation and omit legacy digest and
          *     typedData. Preparation and first submission have separate feature flags,
          *     off by default. With signing enabled, signature-only first submission
-         *     relays the exact stored owner operation on Sepolia. The owner
-         *     personal_signs the 32 raw bytes of userOpHash. Submission is self-funded
-         *     and fee capped; repeat submissions reconcile without rebroadcasting.
+         *     relays the exact stored owner operation. The owner personal_signs the
+         *     32 raw bytes of userOpHash, including the quoted paymaster when sponsored.
+         *     Both funding modes are fee capped; repeat submissions reconcile without rebroadcasting.
          */
         readonly PolicySigning: {
             /** @enum {string} */
@@ -3323,6 +3373,8 @@ export interface components {
             readonly preparationId?: components["schemas"]["Ulid"];
             readonly userOp?: components["schemas"]["OwnerUserOperationV07"];
             readonly userOpHash?: components["schemas"]["Bytes32"];
+            readonly gasFunding?: components["schemas"]["BudgetGasFunding"];
+            /** @description Maximum operation fee including gas covered by a sponsor. */
             readonly maxFeeWei?: string;
             /** Format: int64 */
             readonly expiresAt?: number;
@@ -4424,6 +4476,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["Wallet"];
                 };
             };
+            readonly 400: components["responses"]["BadRequest"];
             readonly 401: components["responses"]["Unauthorized"];
             readonly 404: components["responses"]["NotFound"];
             /** @description Global active wallet limit reached; archive an identity before creating or restoring another. */
